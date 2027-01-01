@@ -1,0 +1,128 @@
+# Fast incremental build layered on top of the prebuilt upstream image.
+# Uses official prebuilt binaries instead of compiling Go tools from source.
+FROM ghcr.io/usestrix/strix-sandbox:1.4.2
+
+USER root
+
+# Prebuilt Anchore Syft & Grype + kubectl + Go security binaries (multi-arch)
+RUN set -eux; \
+    curl -sSfL https://get.anchore.io/syft | sh -s -- -b /usr/local/bin; \
+    curl -sSfL https://get.anchore.io/grype | sh -s -- -b /usr/local/bin; \
+    case "$(uname -m)" in \
+        x86_64) KUBE_ARCH="amd64" ;; \
+        aarch64|arm64) KUBE_ARCH="arm64" ;; \
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    KUBE_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"; \
+    curl -fsSL "https://dl.k8s.io/release/${KUBE_VER}/bin/linux/${KUBE_ARCH}/kubectl" -o /usr/local/bin/kubectl; \
+    chmod 0755 /usr/local/bin/kubectl
+
+RUN python3 - <<'PY'
+import io, json, os, platform, tarfile, urllib.request, zipfile
+
+machine = platform.machine().lower()
+arch_tokens = ("arm64", "aarch64") if machine in ("arm64", "aarch64") else ("amd64", "x86_64", "64-bit")
+exclude_tokens = ("amd64", "x86_64", "386", "i386", "armv6", "armv7") if machine in ("arm64", "aarch64") else ("arm64", "aarch64", "386", "i386", "armv6", "armv7")
+
+repos = [
+    ("hahwul/dalfox", "dalfox"),
+    ("fullstorydev/grpcurl", "grpcurl"),
+    ("BishopFox/cloudfox", "cloudfox"),
+    ("google/osv-scanner", "osv-scanner"),
+    ("lc/gau", "gau"),
+    ("projectdiscovery/alterx", "alterx"),
+    ("projectdiscovery/dnsx", "dnsx"),
+]
+
+for repo, bin_name in repos:
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"User-Agent": "strix-docker-build"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        assets = json.load(r)["assets"]
+    chosen = None
+    for a in assets:
+        name = a["name"].lower()
+        if "linux" not in name:
+            continue
+        if any(bad in name for bad in (".sha256", ".sig", ".asc", ".deb", ".rpm", ".apk", ".sbom")):
+            continue
+        if any(ex in name for ex in exclude_tokens):
+            continue
+        if any(tok in name for tok in arch_tokens):
+            chosen = a
+            break
+    if not chosen:
+        raise RuntimeError(f"No matching Linux binary asset found for {repo} ({machine})")
+
+    url = chosen["browser_download_url"]
+    lname = chosen["name"].lower()
+    print(f"Downloading {bin_name} from {url}")
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strix-docker-build"}), timeout=120) as r:
+        data = r.read()
+
+    out_path = f"/usr/local/bin/{bin_name}"
+    if lname.endswith((".tar.gz", ".tgz")):
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            for m in tf.getmembers():
+                if m.isfile() and os.path.basename(m.name) == bin_name:
+                    with open(out_path, "wb") as f:
+                        f.write(tf.extractfile(m).read())
+                    break
+    elif lname.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for n in zf.namelist():
+                if os.path.basename(n) == bin_name:
+                    with open(out_path, "wb") as f:
+                        f.write(zf.read(n))
+                    break
+    else:
+        with open(out_path, "wb") as f:
+            f.write(data)
+    os.chmod(out_path, 0o755)
+    assert os.path.isfile(out_path), f"Failed to extract {bin_name}"
+PY
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends android-tools-adb && \
+    rm -rf /var/lib/apt/lists/*
+
+# Ensure Node.js >= 22.19 and install morluto/rea (`rea-agents`) for in-sandbox MCP use.
+RUN set -eux; \
+    need_node22=1; \
+    if command -v node >/dev/null 2>&1; then \
+        node_ver="$(node -p 'process.versions.node')"; \
+        major="${node_ver%%.*}"; \
+        rest="${node_ver#*.}"; \
+        minor="${rest%%.*}"; \
+        if [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 19 ]; }; then \
+            need_node22=0; \
+        fi; \
+    fi; \
+    if [ "$need_node22" -eq 1 ]; then \
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; \
+        apt-get install -y --no-install-recommends nodejs; \
+        rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    npm install -g rea-agents && \
+    npm cache clean --force
+
+COPY containers/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+USER pentester
+
+RUN pipx install awscli && \
+    pipx install pip-audit && \
+    pipx install impacket
+
+RUN npm install -g wscat@latest && \
+    npm install -g @modelcontextprotocol/inspector@latest && \
+    npm install -g promptfoo@latest && \
+    npm cache clean --force
+
+RUN /app/.venv/bin/pip install --no-cache-dir mcp
+
+WORKDIR /workspace
+ENTRYPOINT ["docker-entrypoint.sh"]
